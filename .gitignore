@@ -1,0 +1,4 @@
+tmp/
+JSQuAD_*.json
+cached_*
+__pycache__/
