@@ -2,3 +2,7 @@ tmp/
 JSQuAD_*.json
 cached_*
 __pycache__/
+dataset/
+runs/
+transformers/
+wandb/

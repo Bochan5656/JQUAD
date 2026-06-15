@@ -11,8 +11,9 @@ model = AutoModelForQuestionAnswering.from_pretrained(model_name)
 
 # AIに与える知識（文脈）と質問
 #context = "BERTは、GoogleのJacob Devlinらによって2018年に発表された自然言語処理モデルです。Transformerと呼ばれるアーキテクチャのエンコーダ部分を使用しています。"
-context ="イギリスはリーマンショック直後の2008年10月にイングランド銀行のバランスシートを一気に3倍近く増やした後、2008年11月から2009年3月にかけて段階的に縮小させていった。"
-question = "what is country?"
+#context ="イギリスはリーマンショック直後の2008年10月にイングランド銀行のバランスシートを一気に3倍近く増やした後、2008年11月から2009年3月にかけて段階的に縮小させていった。"
+context = "田中太郎は東京都にある株式会社AIソリューションに勤めている"
+question = "東京にある企業は?"
 
 # 入力テキストをトークン化してモデルに渡す
 inputs = tokenizer(question, context, return_tensors="pt")

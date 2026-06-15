@@ -18,6 +18,7 @@
 
 import argparse
 import glob
+import json
 import logging
 import os
 import random
@@ -53,6 +54,84 @@ try:
     from torch.utils.tensorboard import SummaryWriter
 except ImportError:
     from tensorboardX import SummaryWriter
+
+os.environ.setdefault(
+    "WANDB_API_KEY",
+    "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",
+)
+
+_wandb_run = None  # main() で初期化
+
+
+def _wandb_log(metrics, step=None):
+    """wandb が使える場合のみログする。"""
+    if _wandb_run is not None:
+        try:
+            import wandb
+            wandb.log(metrics, step=step)
+        except Exception:
+            pass
+
+
+ALL_ENTITY_TYPES = [
+    "人名", "法人名", "政治的組織名", "その他の組織名",
+    "地名", "施設名", "製品名", "イベント名",
+]
+
+ENTITY_TYPE_TO_QUESTION = {
+    "人名": "文中の人名（Person）は何ですか？",
+    "法人名": "文中の法人名（Corporation）は何ですか？",
+    "政治的組織名": "文中の政治的組織名（Political Organization）は何ですか？",
+    "その他の組織名": "文中のその他の組織名（Other Organization）は何ですか？",
+    "地名": "文中の地名（Location）は何ですか？",
+    "施設名": "文中の施設名（Facility）は何ですか？",
+    "製品名": "文中の製品名（Product）は何ですか？",
+    "イベント名": "文中のイベント名（Event）は何ですか？",
+}
+
+
+def _count_squad_stats(filepath):
+    """SQuAD JSONファイルのデータセット統計を集計する。"""
+    if not filepath or not os.path.exists(filepath):
+        return {}
+    with open(filepath, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    total_qas = answerable = impossible = terminal_neg = 0
+    type_answerable = {t: 0 for t in ALL_ENTITY_TYPES}
+    type_total = {t: 0 for t in ALL_ENTITY_TYPES}
+
+    q_to_type = {v: k for k, v in ENTITY_TYPE_TO_QUESTION.items()}
+
+    for article in data.get("data", []):
+        for para in article.get("paragraphs", []):
+            for qa in para.get("qas", []):
+                total_qas += 1
+                qid = qa.get("id", "")
+                parts = qid.split("::")
+                ent_type = parts[1] if len(parts) >= 3 else q_to_type.get(qa.get("question", ""))
+                step = int(parts[2]) if len(parts) >= 3 else 0
+
+                if qa.get("is_impossible", False):
+                    impossible += 1
+                    if step > 0:
+                        terminal_neg += 1
+                else:
+                    answerable += 1
+                    if ent_type and ent_type in type_answerable:
+                        type_answerable[ent_type] += 1
+
+                if ent_type and ent_type in type_total:
+                    type_total[ent_type] += 1
+
+    return {
+        "total_qas": total_qas,
+        "answerable": answerable,
+        "impossible": impossible,
+        "terminal_neg": terminal_neg,
+        "type_answerable": type_answerable,
+        "type_total": type_total,
+    }
 
 
 logger = logging.getLogger(__name__)
@@ -107,8 +186,8 @@ def train(args, train_dataset, model, tokenizer):
         os.path.join(args.model_name_or_path, "scheduler.pt")
     ):
         # Load in optimizer and scheduler states
-        optimizer.load_state_dict(torch.load(os.path.join(args.model_name_or_path, "optimizer.pt")))
-        scheduler.load_state_dict(torch.load(os.path.join(args.model_name_or_path, "scheduler.pt")))
+        optimizer.load_state_dict(torch.load(os.path.join(args.model_name_or_path, "optimizer.pt"), weights_only=False))
+        scheduler.load_state_dict(torch.load(os.path.join(args.model_name_or_path, "scheduler.pt"), weights_only=False))
 
     if args.fp16:
         try:
@@ -230,13 +309,17 @@ def train(args, train_dataset, model, tokenizer):
 
                 # Log metrics
                 if args.local_rank in [-1, 0] and args.logging_steps > 0 and global_step % args.logging_steps == 0:
+                    step_loss = (tr_loss - logging_loss) / args.logging_steps
+                    step_lr = scheduler.get_lr()[0]
                     # Only evaluate when single GPU otherwise metrics may not average well
                     if args.local_rank == -1 and args.evaluate_during_training:
                         results = evaluate(args, model, tokenizer)
                         for key, value in results.items():
                             tb_writer.add_scalar("eval_{}".format(key), value, global_step)
-                    tb_writer.add_scalar("lr", scheduler.get_lr()[0], global_step)
-                    tb_writer.add_scalar("loss", (tr_loss - logging_loss) / args.logging_steps, global_step)
+                        _wandb_log({"qa/eval_" + k: v for k, v in results.items()}, step=global_step)
+                    tb_writer.add_scalar("lr", step_lr, global_step)
+                    tb_writer.add_scalar("loss", step_loss, global_step)
+                    _wandb_log({"qa/train_loss": step_loss, "qa/learning_rate": step_lr}, step=global_step)
                     logging_loss = tr_loss
 
                 # Save model checkpoint
@@ -420,7 +503,7 @@ def load_and_cache_examples(args, tokenizer, evaluate=False, output_examples=Fal
     # Init features and dataset from cache if it exists
     if os.path.exists(cached_features_file) and not args.overwrite_cache:
         logger.info("Loading features from cached file %s", cached_features_file)
-        features_and_dataset = torch.load(cached_features_file)
+        features_and_dataset = torch.load(cached_features_file, weights_only=False)
         features, dataset, examples = (
             features_and_dataset["features"],
             features_and_dataset["dataset"],
@@ -580,18 +663,19 @@ def main():
     parser.add_argument(
         "--per_gpu_eval_batch_size", default=8, type=int, help="Batch size per GPU/CPU for evaluation."
     )
-    parser.add_argument("--learning_rate", default=5e-5, type=float, help="The initial learning rate for Adam.")
+    # ---- NER/QA 共通デフォルト値 ----
+    parser.add_argument("--learning_rate", default=3e-5, type=float, help="The initial learning rate for Adam.")
     parser.add_argument(
         "--gradient_accumulation_steps",
         type=int,
         default=1,
         help="Number of updates steps to accumulate before performing a backward/update pass.",
     )
-    parser.add_argument("--weight_decay", default=0.0, type=float, help="Weight decay if we apply some.")
+    parser.add_argument("--weight_decay", default=0.01, type=float, help="Weight decay if we apply some.")
     parser.add_argument("--adam_epsilon", default=1e-8, type=float, help="Epsilon for Adam optimizer.")
     parser.add_argument("--max_grad_norm", default=1.0, type=float, help="Max gradient norm.")
     parser.add_argument(
-        "--num_train_epochs", default=3.0, type=float, help="Total number of training epochs to perform."
+        "--num_train_epochs", default=2.0, type=float, help="Total number of training epochs to perform."
     )
     parser.add_argument(
         "--max_steps",
@@ -599,7 +683,7 @@ def main():
         type=int,
         help="If > 0: set total number of training steps to perform. Override num_train_epochs.",
     )
-    parser.add_argument("--warmup_steps", default=0, type=int, help="Linear warmup over warmup_steps.")
+    parser.add_argument("--warmup_steps", default=500, type=int, help="Linear warmup over warmup_steps.")
     parser.add_argument(
         "--n_best_size",
         default=20,
@@ -753,6 +837,57 @@ def main():
 
     logger.info("Training/evaluation parameters %s", args)
 
+    # wandb 初期化（メインプロセスのみ）
+    global _wandb_run
+    if args.local_rank in [-1, 0]:
+        try:
+            import wandb
+            _wandb_run = wandb.init(
+                project="NERvsQA",
+                name="QA",
+                config={
+                    "model": args.model_name_or_path,
+                    "learning_rate": args.learning_rate,
+                    "warmup_steps": args.warmup_steps,
+                    "weight_decay": args.weight_decay,
+                    "num_train_epochs": args.num_train_epochs,
+                    "per_gpu_train_batch_size": args.per_gpu_train_batch_size,
+                    "per_gpu_eval_batch_size": args.per_gpu_eval_batch_size,
+                    "max_seq_length": args.max_seq_length,
+                    "seed": args.seed,
+                    "version_2_with_negative": args.version_2_with_negative,
+                    "train_file": args.train_file,
+                    "predict_file": args.predict_file,
+                    "task": "QA",
+                },
+            )
+            # データセット統計ログ
+            for split_name, fpath in [("train", args.train_file), ("eval", args.predict_file)]:
+                stats = _count_squad_stats(fpath)
+                if not stats:
+                    continue
+                print(f"\n===== データセット統計 ({split_name}) =====")
+                print(f"  QAペア総数: {stats['total_qas']}  answerable: {stats['answerable']}  impossible: {stats['impossible']}")
+                print(f"  終端負例: {stats['terminal_neg']}  ゼロ負例: {stats['impossible'] - stats['terminal_neg']}")
+                print("  タイプ別 answerable QA数:")
+                for t in ALL_ENTITY_TYPES:
+                    print(f"    {t:12s}: {stats['type_answerable'].get(t, 0)}")
+
+                prefix = f"dataset_{split_name}"
+                wandb.log({
+                    f"{prefix}/total_qas": stats["total_qas"],
+                    f"{prefix}/answerable": stats["answerable"],
+                    f"{prefix}/impossible": stats["impossible"],
+                    f"{prefix}/terminal_neg": stats["terminal_neg"],
+                })
+                table = wandb.Table(columns=["entity_type", "answerable_count", "total_count"])
+                for t in ALL_ENTITY_TYPES:
+                    table.add_data(t, stats["type_answerable"].get(t, 0), stats["type_total"].get(t, 0))
+                wandb.log({f"{prefix}/entity_type_counts": table})
+        except Exception as e:
+            logger.warning("wandb 初期化失敗（スキップ）: %s", e)
+            _wandb_run = None
+
     # Before we do anything with models, we want to ensure that we get fp16 execution of torch.einsum if args.fp16 is set.
     # Otherwise it'll default to "promote" mode, and we'll get fp32 operations. Note that running `--fp16_opt_level="O2"` will
     # remove the need for this code, but it is still valid.
@@ -822,6 +957,15 @@ def main():
             results.update(result)
 
     logger.info("Results: {}".format(results))
+
+    # wandb に最終評価結果をログ
+    if results and _wandb_run is not None:
+        try:
+            import wandb
+            wandb.log({"qa/final_" + k: v for k, v in results.items()})
+            wandb.finish()
+        except Exception:
+            pass
 
     return results
 
