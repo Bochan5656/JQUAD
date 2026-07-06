@@ -5,24 +5,73 @@ QAペアのID形式: "<curid>::<type>::<step>"
   - (curid, type) ごとにグループ化し、全文contextでモデルを反復推論
   - グループ内のanswerable qaの回答集合を正解集合として TP/FP/FN を集計
   - カテゴリ（エンティティタイプ/質問文）別に Precision / Recall / F1 を出力
-  - 結果を wandb でログ
 
 使用方法:
-  conda run -n squad python evaluate_per_category.py \\
-      --eval_file ../NER2QA/squad_v2_validation.json \\
-      --model_dir tmp/NERvsQA
+  conda run -n squad python eval_model.py \\
+      --eval_file ../../create_dataset/dataset/squad_v2_validation_filtered.json \\
+      --model_dir /path/to/checkpoint
 """
 
 import json
 import os
 import argparse
 import sys
+import unicodedata
+import datetime
 from collections import defaultdict
 import torch
 from transformers import AutoTokenizer, AutoModelForQuestionAnswering
 from tqdm import tqdm
 
-os.environ.setdefault("WANDB_API_KEY", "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")
+# NER / QA の評価出力フォーマットを統一するための共通定義 -----------------
+# 8エンティティ種別。NER・QA双方でこの順序・名称でカテゴリを並べる。
+CATEGORY_ORDER = [
+    "人名", "法人名", "政治的組織名", "その他の組織名",
+    "地名", "施設名", "製品名", "イベント名",
+]
+
+
+def _disp_width(s):
+    """全角文字を2幅として数えた表示幅を返す。"""
+    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in str(s))
+
+
+def _pad(s, width):
+    """表示幅basisで左詰めパディングする。"""
+    s = str(s)
+    return s + " " * max(0, width - _disp_width(s))
+
+
+def _format_row(cat, p, r, f, sup, tp, fp, fn):
+    return (
+        f"{_pad(cat, 20)} | {p:>9.4f} | {r:>9.4f} | {f:>9.4f} | "
+        f"{sup:>8d} | {tp:>6d} | {fp:>6d} | {fn:>6d}"
+    )
+
+
+def print_results_table(per_category_rows, overall_row, extra_lines=None):
+    """NER / QA 共通の評価結果テーブルを出力する。
+
+    per_category_rows / overall_row はいずれも
+    [category, precision, recall, f1, support, tp, fp, fn] の並び。
+    extra_lines は表の下に追加表示する補足行（アプローチ固有指標など）。
+    """
+    TOTAL_W = 94
+    print("\n========== 評価結果 (カテゴリ別) ==========")
+    header = (
+        f"{_pad('Category', 20)} | {'Precision':>9} | {'Recall':>9} | "
+        f"{'F1':>9} | {'Support':>8} | {'TP':>6} | {'FP':>6} | {'FN':>6}"
+    )
+    print(header)
+    print("-" * TOTAL_W)
+    for row in per_category_rows:
+        print(_format_row(*row))
+    print("-" * TOTAL_W)
+    print(_format_row(*overall_row))
+    if extra_lines:
+        for line in extra_lines:
+            print(line)
+    print("=" * TOTAL_W)
 
 ENTITY_TYPE_TO_QUESTION = {
     "人名": "文中の人名（Person）は何ですか？",
@@ -184,18 +233,7 @@ def load_grouped_data(eval_file):
 
 
 def evaluate(eval_file, model_dir):
-    try:
-        import wandb
-        run = wandb.init(
-            project="NERvsQA",
-            name="QA",
-            config={"eval_file": eval_file, "model_dir": model_dir},
-        )
-        use_wandb = True
-    except Exception as e:
-        print(f"[wandb] 初期化失敗（スキップ）: {e}")
-        use_wandb = False
-
+    model_dir = os.path.abspath(model_dir)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"モデルを読み込んでいます: {model_dir} (device={device})")
     tokenizer = AutoTokenizer.from_pretrained(model_dir)
@@ -211,9 +249,15 @@ def evaluate(eval_file, model_dir):
     # カテゴリ別集計
     category_metrics = defaultdict(lambda: {"tp": 0, "fp": 0, "fn": 0})
     total_tp = total_fp = total_fn = 0
+    MAX_DET = 10
+    tp_detections = []
+    fp_detections = []
+    fn_detections = []
 
     for group in tqdm(groups):
         question = group["question"]
+        # 集計カテゴリは NER と揃えてエンティティ型名にする（取れない場合は質問文）
+        category = group.get("ent_type") or question
         full_context = group["full_context"]
         gold_answers_raw = group["gold_answers"]
 
@@ -227,8 +271,17 @@ def evaluate(eval_file, model_dir):
             # contextが空: 予測なし
             if gold_answers:
                 fn = len(gold_answers)
-                category_metrics[question]["fn"] += fn
+                category_metrics[category]["fn"] += fn
                 total_fn += fn
+                for fn_ans in gold_answers:
+                    if len(fn_detections) < MAX_DET:
+                        fn_detections.append({
+                            "category": category,
+                            "question": question,
+                            "answer": fn_ans,
+                            "gold_answers": gold_answers,
+                            "context_snippet": "",
+                        })
             continue
 
         if not gold_answers:
@@ -238,8 +291,18 @@ def evaluate(eval_file, model_dir):
             )
             if pred_answers:
                 fp = len(pred_answers)
-                category_metrics[question]["fp"] += fp
+                category_metrics[category]["fp"] += fp
                 total_fp += fp
+                snippet = full_context[:200].replace("\n", " ")
+                for fp_ans in pred_answers:
+                    if len(fp_detections) < MAX_DET:
+                        fp_detections.append({
+                            "category": category,
+                            "question": question,
+                            "answer": fp_ans,
+                            "gold_answers": gold_answers,
+                            "context_snippet": snippet,
+                        })
             continue
 
         pred_answers = extract_answers_iteratively(
@@ -260,62 +323,103 @@ def evaluate(eval_file, model_dir):
         fp = len(pred_answers) - len(matched_preds)
         fn = len(gold_answers) - len(matched_golds)
 
-        category_metrics[question]["tp"] += tp
-        category_metrics[question]["fp"] += fp
-        category_metrics[question]["fn"] += fn
+        category_metrics[category]["tp"] += tp
+        category_metrics[category]["fp"] += fp
+        category_metrics[category]["fn"] += fn
         total_tp += tp
         total_fp += fp
         total_fn += fn
 
-    # 結果出力
-    print("\n========== 評価結果 (カテゴリ/質問文別) ==========")
-    print(f"{'Category (Question)':<46} | {'Precision':>9} | {'Recall':>6} | {'F1':>8} | {'正解数':>6} | {'TP':>8} | {'FP':>8} | {'FN':>8}")
-    print("-" * 120)
+        snippet = full_context[:200].replace("\n", " ")
 
-    wandb_rows = []
-    for category, metrics in sorted(category_metrics.items()):
-        tp, fp, fn = metrics["tp"], metrics["fp"], metrics["fn"]
+        for pi in matched_preds:
+            if len(tp_detections) < MAX_DET:
+                tp_detections.append({
+                    "category": category,
+                    "question": question,
+                    "answer": pred_answers[pi],
+                    "gold_answers": gold_answers,
+                    "context_snippet": snippet,
+                })
+
+        for pi in range(len(pred_answers)):
+            if pi not in matched_preds and len(fp_detections) < MAX_DET:
+                fp_detections.append({
+                    "category": category,
+                    "question": question,
+                    "answer": pred_answers[pi],
+                    "gold_answers": gold_answers,
+                    "context_snippet": snippet,
+                })
+
+        for gi in range(len(gold_answers)):
+            if gi not in matched_golds and len(fn_detections) < MAX_DET:
+                fn_detections.append({
+                    "category": category,
+                    "question": question,
+                    "answer": gold_answers[gi],
+                    "gold_answers": gold_answers,
+                    "context_snippet": snippet,
+                })
+
+    # 結果出力（NER と共通のテーブルフォーマット）
+    def _metrics_row(cat):
+        m = category_metrics[cat]
+        tp, fp, fn = m["tp"], m["fp"], m["fn"]
         precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
         recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
         f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
-        total_golds = tp + fn
-        cat_str = category + " " * max(0, 44 - len(category) * 2)
-        print(f"{cat_str} | {precision:9.4f} | {recall:6.4f} | {f1:8.4f} | {total_golds:6d} | {tp:8d} | {fp:8d} | {fn:8d}")
-        wandb_rows.append([category, precision, recall, f1, total_golds, tp, fp, fn])
+        support = tp + fn
+        return [cat, precision, recall, f1, support, tp, fp, fn]
 
-    print("-" * 120)
+    # CATEGORY_ORDER順に並べ、その後に未知カテゴリを追加
+    per_category_rows = []
+    for cat in CATEGORY_ORDER:
+        if cat in category_metrics:
+            per_category_rows.append(_metrics_row(cat))
+    for cat in sorted(category_metrics):
+        if cat not in CATEGORY_ORDER:
+            per_category_rows.append(_metrics_row(cat))
+
     total_precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) > 0 else 0.0
     total_recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 0.0
     total_f1 = 2 * total_precision * total_recall / (total_precision + total_recall) if (total_precision + total_recall) > 0 else 0.0
     total_golds_all = total_tp + total_fn
-    print(f"{'Overall (全体)':<46} | {total_precision:9.4f} | {total_recall:6.4f} | {total_f1:8.4f} | {total_golds_all:6d} | {total_tp:8d} | {total_fp:8d} | {total_fn:8d}")
-    print("=" * 120)
+    overall_row = ["Overall", total_precision, total_recall, total_f1,
+                   total_golds_all, total_tp, total_fp, total_fn]
 
-    if use_wandb:
-        try:
-            table = wandb.Table(
-                columns=["category", "precision", "recall", "f1", "support", "tp", "fp", "fn"]
-            )
-            for row in wandb_rows:
-                table.add_data(*row)
-            wandb.log({
-                "qa/overall_precision": total_precision,
-                "qa/overall_recall": total_recall,
-                "qa/overall_f1": total_f1,
-                "qa/total_support": total_golds_all,
-                "qa/total_tp": total_tp,
-                "qa/total_fp": total_fp,
-                "qa/total_fn": total_fn,
-                "qa/per_category": table,
-            })
-            print(f"\n[wandb] ログ完了: {run.url}")
-            wandb.finish()
-        except Exception as e:
-            print(f"[wandb] ログ失敗: {e}")
+    print_results_table(per_category_rows, overall_row)
+
+    # 検出レポートをファイルへ出力（TP/FP/FN 各10件）
+    false_det_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../logs/false_detection")
+    os.makedirs(false_det_dir, exist_ok=True)
+    false_det_path = os.path.join(false_det_dir, "false_detection.txt")
+
+    def _write_section(fout, title, entries, answer_label):
+        fout.write(f"\n{'=' * 50}\n")
+        fout.write(f"{title}（{len(entries)}件）\n")
+        fout.write(f"{'=' * 50}\n")
+        for idx, det in enumerate(entries, 1):
+            fout.write(f"[{idx}]\n")
+            fout.write(f"  カテゴリ : {det['category']}\n")
+            fout.write(f"  質問     : {det['question']}\n")
+            fout.write(f"  {answer_label}: {det['answer']}\n")
+            fout.write(f"  正解一覧  : {', '.join(det['gold_answers'])}\n")
+            fout.write(f"  文脈(先頭200字): {det['context_snippet']}\n\n")
+
+    with open(false_det_path, "w", encoding="utf-8") as fout:
+        fout.write("=== QA 検出レポート（TP/FP/FN 各先頭10件）===\n")
+        fout.write(f"出力日時: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+        _write_section(fout, "TP（正しく検出）", tp_detections, "予測（正）")
+        _write_section(fout, "FP（過剰検出）", fp_detections, "予測（誤）")
+        _write_section(fout, "FN（未検出）", fn_detections, "未検出正解")
+        fout.write(f"\n合計: TP {len(tp_detections)}件, FP {len(fp_detections)}件, FN {len(fn_detections)}件（各先頭10件のみ）\n")
+
+    print(f"\n検出レポートを出力しました: {false_det_path}（TP {len(tp_detections)}件, FP {len(fp_detections)}件, FN {len(fn_detections)}件）")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="QA評価（反復1問1答 + wandb）")
+    parser = argparse.ArgumentParser(description="QA評価（反復1問1答）")
     parser.add_argument("--eval_file", type=str, required=True,
                         help="評価用SQuADデータ (例: ../NER2QA/squad_v2_validation.json)")
     parser.add_argument("--model_dir", type=str, required=True,
